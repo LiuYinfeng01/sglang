@@ -279,10 +279,14 @@ TP_SIZE=4 bash launch_qwen4_35b_a3b_fp8_mi308x_tp2_tp4.sh
 
 # PTPC FP8: standalone TP1 + MTP
 bash launch_qwen4_35b_a3b_fp8_mi308x_tp1.sh
+
+# PTPC FP8: standalone TP1 target-only
+MTP=0 bash launch_qwen4_35b_a3b_fp8_mi308x_tp1.sh
 ```
 
 TP1, TP2 and TP4 all default to `/models/Qwen4-35B-A3B-PTPC-FP8-PLE-BF16`.
-Override with `MODEL_PATH` as needed.
+Override with `MODEL_PATH` as needed; `MODEL_PATH=/models/Qwen4-35B-A3B` serves the original BF16 checkpoint
+with the same recipes.
 
 ### Run benchmark
 
@@ -313,6 +317,83 @@ bash run_gsm8k.sh
 Recorded MI308X TP2 results: **99.0% (198/200) target-only**, **98.5% (197/200) with MTP**,
 both with zero request errors. Those runs used 32K context, 8K prefill chunks and a 64K total-token cap;
 they do not validate TP1, TP4 or 256K requests. The CI matrix below currently covers Qwen3.5/Qwen3.8.
+
+### BF16 vs PTPC FP8 concurrency sweep
+
+`run_qwen4_35b_a3b_bench.sh` serves each checkpoint with the launchers above at TP1, TP2 and TP4, with MTP off
+and on, and drives every server with the concurrency client at concurrency 1, 2, 4, 8, 12, 16 and 32: random
+prompts, 8000 input / 500 output tokens, `LLM_AUTO_SEQ_SIGMA=4` and `ignore_eos`. The client is
+`/models/benchmark_example-20261013-363695ea/concurrency`; it needs the packages that `Dockerfile.ci` installs.
+
+```bash
+pip install --no-deps aliyun-python-sdk-core==2.16.1 aliyun-python-sdk-kms==2.16.5 \
+  crcmod==1.7 jmespath==1.1.0 oss2==2.19.1 pycryptodome==4.2.0
+# Both checkpoints, TP1/TP2/TP4, MTP off and on, on GPUs 4,5,6,7 and port 30804
+bash run_qwen4_35b_a3b_bench.sh
+# One checkpoint and configuration
+MODEL_PATHS=/models/Qwen4-35B-A3B-PTPC-FP8-PLE-BF16 TP_SIZES=2 MTP_MODES=1 bash run_qwen4_35b_a3b_bench.sh
+```
+
+`GPUS`, `PORT`, `CONCURRENCY`, `INPUT_TOKENS` and `OUTPUT_TOKENS` override the defaults. The output directory
+(`logs/qwen4_35b_a3b_bench_<UTC time>/` unless `OUTPUT_DIR` is set) keeps each server and client log, and
+`summary.md` / `summary.csv` with TTFT, TPOT, E2E, QPS, QPS/GPU (QPS / TP) and the mean MTP accept length.
+
+Recorded on MI308X with PTL enabled (`VECTOR,F8`), in
+`rocm/ali-private:ubuntu22.04_rocm7.14.0_cp310_torch2.12.0_sglang_5ee0b06_aiter_6f3c963_atom_5aee8b1_20261203`
+with this branch in `/opt/sglang`. Against BF16, PTPC FP8 raises QPS by 9-12% at concurrency 1 and, at
+concurrency 32, by 44% / 19% at TP1 (MTP off / on), 24% / 29% at TP2 and 11% / 12% at TP4.
+Random prompts give an MTP accept length of 3.7-3.9 out of 4, against 2.7-3.2 on GSM8K, so the MTP rows overstate
+real-traffic gains. GSM8K at TP2 with MTP: BF16 98.0% (196/200), PTPC FP8 98.5% (197/200), with zero request errors.
+
+<details>
+<summary>BF16 / PTPC FP8 results per configuration</summary>
+
+| TP | MTP | Concurrency | TTFT (ms) | TPOT (ms) | E2E (ms) | QPS/GPU | FP8 QPS gain |
+|---|---|---|---|---|---|---|---|
+| 1 | off | 1 | 735 / 520 | 13.38 / 12.52 | 7404 / 6761 | 0.135 / 0.148 | +9% |
+| 1 | off | 2 | 737 / 621 | 16.08 / 14.87 | 8737 / 8027 | 0.229 / 0.249 | +9% |
+| 1 | off | 4 | 674 / 530 | 20.17 / 18.29 | 10778 / 9688 | 0.371 / 0.413 | +11% |
+| 1 | off | 8 | 755 / 577 | 26.47 / 23.00 | 13931 / 12029 | 0.574 / 0.665 | +16% |
+| 1 | off | 12 | 703 / 552 | 41.46 / 28.74 | 21377 / 14848 | 0.561 / 0.808 | +44% |
+| 1 | off | 16 | 696 / 566 | 47.83 / 33.57 | 24503 / 17245 | 0.653 / 0.928 | +42% |
+| 1 | off | 32 | 811 / 680 | 72.82 / 50.26 | 37016 / 25626 | 0.865 / 1.249 | +44% |
+| 1 | on | 1 | 642 / 544 | 4.99 / 4.65 | 3112 / 2771 | 0.321 / 0.361 | +12% |
+| 1 | on | 2 | 776 / 814 | 5.77 / 5.09 | 3646 / 3329 | 0.549 / 0.601 | +9% |
+| 1 | on | 4 | 675 / 555 | 10.25 / 7.62 | 5834 / 4386 | 0.686 / 0.912 | +33% |
+| 1 | on | 8 | 828 / 719 | 15.59 / 11.57 | 8686 / 6495 | 0.921 / 1.232 | +34% |
+| 1 | on | 12 | 823 / 617 | 20.00 / 16.80 | 10861 / 8992 | 1.105 / 1.335 | +21% |
+| 1 | on | 16 | 850 / 744 | 25.68 / 21.55 | 13665 / 11434 | 1.171 / 1.399 | +20% |
+| 1 | on | 32 | 1234 / 1069 | 50.74 / 42.23 | 26313 / 22022 | 1.216 / 1.453 | +19% |
+| 2 | off | 1 | 424 / 351 | 12.67 / 11.46 | 6740 / 6068 | 0.074 / 0.082 | +11% |
+| 2 | off | 2 | 430 / 347 | 14.59 / 13.13 | 7699 / 6885 | 0.130 / 0.145 | +12% |
+| 2 | off | 4 | 378 / 289 | 17.08 / 15.08 | 8917 / 7820 | 0.224 / 0.256 | +14% |
+| 2 | off | 8 | 419 / 439 | 20.79 / 19.46 | 10770 / 10082 | 0.371 / 0.397 | +7% |
+| 2 | off | 12 | 399 / 293 | 25.00 / 21.28 | 12837 / 10893 | 0.467 / 0.551 | +18% |
+| 2 | off | 16 | 384 / 311 | 27.84 / 23.57 | 14222 / 12031 | 0.562 / 0.665 | +18% |
+| 2 | off | 32 | 420 / 355 | 38.48 / 31.04 | 19533 / 15772 | 0.819 / 1.014 | +24% |
+| 2 | on | 1 | 378 / 295 | 4.27 / 3.89 | 2506 / 2231 | 0.200 / 0.224 | +12% |
+| 2 | on | 2 | 407 / 314 | 5.00 / 5.16 | 2888 / 2942 | 0.346 / 0.340 | -2% |
+| 2 | on | 4 | 379 / 300 | 6.55 / 5.92 | 3662 / 3264 | 0.546 / 0.613 | +12% |
+| 2 | on | 8 | 497 / 343 | 9.68 / 7.86 | 5369 / 4254 | 0.745 / 0.940 | +26% |
+| 2 | on | 12 | 459 / 366 | 12.88 / 10.56 | 6871 / 5614 | 0.873 / 1.069 | +22% |
+| 2 | on | 16 | 494 / 376 | 16.21 / 13.33 | 8474 / 6951 | 0.944 / 1.151 | +22% |
+| 2 | on | 32 | 637 / 436 | 30.23 / 23.59 | 15711 / 12222 | 1.018 / 1.309 | +29% |
+| 4 | off | 1 | 364 / 267 | 12.31 / 11.14 | 6499 / 5822 | 0.038 / 0.043 | +12% |
+| 4 | off | 2 | 373 / 327 | 14.13 / 13.11 | 7424 / 6859 | 0.067 / 0.073 | +8% |
+| 4 | off | 4 | 344 / 281 | 16.15 / 14.95 | 8419 / 7756 | 0.119 / 0.129 | +9% |
+| 4 | off | 8 | 351 / 299 | 18.74 / 17.18 | 9680 / 8855 | 0.207 / 0.226 | +9% |
+| 4 | off | 12 | 341 / 285 | 21.94 / 20.04 | 11261 / 10260 | 0.266 / 0.292 | +10% |
+| 4 | off | 16 | 333 / 293 | 24.26 / 22.37 | 12389 / 11419 | 0.323 / 0.350 | +9% |
+| 4 | off | 32 | 378 / 334 | 32.16 / 28.96 | 16359 / 14723 | 0.489 / 0.543 | +11% |
+| 4 | on | 1 | 329 / 299 | 4.28 / 3.94 | 2451 / 2235 | 0.102 / 0.112 | +10% |
+| 4 | on | 2 | 345 / 350 | 4.90 / 4.48 | 2806 / 2585 | 0.178 / 0.193 | +9% |
+| 4 | on | 4 | 328 / 298 | 6.02 / 6.08 | 3342 / 3358 | 0.299 / 0.298 | 0% |
+| 4 | on | 8 | 333 / 444 | 8.31 / 7.26 | 4584 / 4058 | 0.436 / 0.493 | +13% |
+| 4 | on | 12 | 396 / 373 | 11.32 / 10.14 | 6061 / 5409 | 0.495 / 0.555 | +12% |
+| 4 | on | 16 | 383 / 378 | 13.89 / 12.46 | 7257 / 6556 | 0.551 / 0.610 | +11% |
+| 4 | on | 32 | 500 / 436 | 25.10 / 22.49 | 12990 / 11586 | 0.616 / 0.691 | +12% |
+
+</details>
 
 <details>
 <summary>Qwen 3.5 & Qwen 3.8 CI Overview</summary>
