@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Qwen4-35B-A3B PTPC FP8, MI308X TP1; launch parameters from /opt/tp1.md.
-# Example: QWEN4_GPU_IDS=4 bash evaluation/launch_qwen4_35b_a3b_fp8_mi308x_tp1.sh
+# Example: QWEN4_GPU_IDS=4 MTP=1 bash evaluation/launch_qwen4_35b_a3b_fp8_mi308x_tp1.sh
 set -euo pipefail
 # In Docker image that ships both pure SGLang and the ATOM sglang plugin,
 # By default, during the sglang server launch, ATOM sglang plugin will be loaded automatically.
@@ -37,6 +37,8 @@ export SGLANG_LOG_QSA_INDEXER_BACKEND=1
 
 # Use the same PTPC FP8 / BF16 PLE checkpoint as the TP2/TP4 launcher.
 MODEL_PATH="${MODEL_PATH:-/models/Qwen4-35B-A3B-PTPC-FP8-PLE-BF16}"
+MTP="${MTP:-1}"
+[[ "$MTP" == 0 || "$MTP" == 1 ]] || { echo 'MTP must be 0 or 1' >&2; exit 2; }
 command=(
   "${SERVER_PYTHON:-/usr/bin/python}" -m sglang.launch_server
   --model-path "${MODEL_PATH}"
@@ -44,10 +46,6 @@ command=(
   --tp-size 1
   --attention-backend aiter
   --linear-attn-verify-backend aiter
-  --speculative-algorithm EAGLE
-  --speculative-num-steps 3
-  --speculative-eagle-topk 1
-  --speculative-num-draft-tokens 4
   --max-running-requests "${MAX_RUNNING_REQUESTS:-32}"
   --cuda-graph-config '{"decode":{"backend":"full","max_bs":32}}'
   --disable-radix-cache
@@ -59,8 +57,12 @@ command=(
   --host "${HOST:-0.0.0.0}"
   --port "${PORT:-30000}"
 )
+if [[ "$MTP" == 1 ]]; then
+  command+=(--speculative-algorithm EAGLE --speculative-num-steps 3
+            --speculative-eagle-topk 1 --speculative-num-draft-tokens 4)
+fi
 command+=("$@")
-printf 'Visible GPUs=%s; TP=1; SDMA=off; MTP=EAGLE 3/1/4\n' "$HIP_VISIBLE_DEVICES"
+printf 'Visible GPUs=%s; TP=1; SDMA=off; MTP=%s\n' "$HIP_VISIBLE_DEVICES" "$MTP"
 printf '%q ' "${command[@]}"
 printf '\n'
 exec "${command[@]}"
